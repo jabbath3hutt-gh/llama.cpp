@@ -5186,6 +5186,74 @@ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1
     return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 }
 
+// MUL_MAT with one row in src0 and one column in src1 per batch: dst[b] = dot(src0[:, b], src1[:, b]).
+// Qwen4's PLE depthwise conv (blk.N.ple_conv1d, src0 4x1x8192 BF16) lands here. The generic path
+// loops over the 8192 batches on the host and launches kernels per batch (~50 ms/token on Arc);
+// this does all batches in one launch, one sub-group per output.
+static bool ggml_sycl_mul_mat_batched_dot_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (src0->ne[1] != 1 || src1->ne[1] != 1 || dst->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    if (src0->buffer && ggml_backend_buffer_is_sycl_split(src0->buffer)) {
+        return false;
+    }
+    if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (src0->ne[2] * src0->ne[3] < 2 || src1->ne[2] % src0->ne[2] != 0 || src1->ne[3] % src0->ne[3] != 0) {
+        return false;
+    }
+    return true;
+}
+
+static inline float ggml_sycl_load_as_f32(const char * p, ggml_type t) {
+    if (t == GGML_TYPE_F32) {
+        return *(const float *) p;
+    }
+    if (t == GGML_TYPE_F16) {
+        return (float) *(const sycl::half *) p;
+    }
+    const uint32_t bits = ((uint32_t) *(const uint16_t *) p) << 16;
+    return sycl::bit_cast<float>(bits);
+}
+
+static void ggml_sycl_mul_mat_batched_dot(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                          const ggml_tensor * src1, ggml_tensor * dst) {
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne02 = src0->ne[2], ne03 = src0->ne[3];
+    const int64_t ne12 = src1->ne[2], ne13 = src1->ne[3];
+    const int64_t r2 = ne12 / ne02, r3 = ne13 / ne03;
+    const size_t nb00 = src0->nb[0], nb02 = src0->nb[2], nb03 = src0->nb[3];
+    const size_t nb12 = src1->nb[2], nb13 = src1->nb[3];
+    const size_t nb2  = dst->nb[2],  nb3  = dst->nb[3];
+    const ggml_type t0 = src0->type;
+    const char * x = (const char *) src0->data;
+    const char * y = (const char *) src1->data;
+    char *       d = (char *) dst->data;
+    const int64_t n_out = ne12 * ne13;
+    dpct::queue_ptr stream = ctx.stream();
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(n_out * WARP_SIZE), sycl::range<1>(WARP_SIZE)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int64_t o   = it.get_group(0);
+            const int64_t i12 = o % ne12;
+            const int64_t i13 = o / ne12;
+            const char * xr = x + (i12 / r2) * nb02 + (i13 / r3) * nb03;
+            const float * yr = (const float *) (y + i12 * nb12 + i13 * nb13);
+            float sum = 0.0f;
+            for (int64_t k = it.get_local_id(0); k < ne00; k += WARP_SIZE) {
+                sum += ggml_sycl_load_as_f32(xr + k * nb00, t0) * yr[k];
+            }
+            sum = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
+            if (it.get_local_id(0) == 0) {
+                *(float *) (d + i12 * nb2 + i13 * nb3) = sum;
+            }
+        });
+}
+
 static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
@@ -5197,6 +5265,11 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     // asserts GGML_OP_MUL_MAT for the same reason.
     if (dst->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
         ggml_sycl_op_fwht(ctx, src1, dst)) {
+        return;
+    }
+
+    if (dst->op == GGML_OP_MUL_MAT && ggml_sycl_mul_mat_batched_dot_ok(src0, src1, dst)) {
+        ggml_sycl_mul_mat_batched_dot(ctx, src0, src1, dst);
         return;
     }
 
@@ -7054,6 +7127,10 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
 
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
+
+    if (ggml_sycl_mul_mat_batched_dot_ok(src0, src1, dst)) {
+        return false;
+    }
 
     // the branch order below follows the dispatch in ggml_sycl_mul_mat(); the F16 branches end in
     // a vector kernel or the batched oneMKL path, neither of which uses oneDNN
