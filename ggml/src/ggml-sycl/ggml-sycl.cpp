@@ -6824,6 +6824,16 @@ static std::string ggml_sycl_prof_label(const ggml_tensor * node, int fused) {
     if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[1]) {
         char b[64]; snprintf(b, sizeof(b), "/%s kv=%lld", ggml_type_name(node->src[1]->type), (long long) node->src[1]->ne[1]); l += b;
     }
+    if (node->op == GGML_OP_MUL_MAT && node->src[0] && node->src[1] && node->src[0]->type == GGML_TYPE_BF16) {
+        char b[256];
+        snprintf(b, sizeof(b), " [%s %lldx%lldx%lld c%d buf=%s | %s %s %lldx%lldx%lld c%d buf=%s]", node->src[0]->name,
+                 (long long) node->src[0]->ne[0], (long long) node->src[0]->ne[1], (long long) node->src[0]->ne[2],
+                 (int) ggml_is_contiguous(node->src[0]), node->src[0]->buffer ? ggml_backend_buffer_name(node->src[0]->buffer) : "-",
+                 node->src[1]->name, ggml_type_name(node->src[1]->type), (long long) node->src[1]->ne[0],
+                 (long long) node->src[1]->ne[1], (long long) node->src[1]->ne[2], (int) ggml_is_contiguous(node->src[1]),
+                 node->src[1]->buffer ? ggml_backend_buffer_name(node->src[1]->buffer) : "-");
+        l += b;
+    }
     if (fused > 0) { char b[24]; snprintf(b, sizeof(b), "+fused%d", fused); l += b; }
     return l;
 }
