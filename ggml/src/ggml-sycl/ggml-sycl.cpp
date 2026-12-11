@@ -6777,8 +6777,74 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
     return skip;
 }
 
+// ---- per-op profiler (GGML_SYCL_OP_PROF=1) -------------------------------------------
+// Synchronises the stream after every node and accumulates wall time per op label.
+// Diagnostic only: serialises execution, so totals include per-launch sync overhead.
+#include <chrono>
+#include <map>
+#include <mutex>
+static bool g_sycl_recording_graph = false;
+struct ggml_sycl_op_prof {
+    struct ent { double us = 0; long long n = 0; };
+    std::mutex mtx;
+    std::map<std::string, ent> stats[GGML_SYCL_MAX_DEVICES];
+    long long graphs[GGML_SYCL_MAX_DEVICES] = {};
+    double graph_us[GGML_SYCL_MAX_DEVICES] = {};
+    int every = 0;
+    bool enabled = false;
+    ggml_sycl_op_prof() {
+        const char * e = getenv("GGML_SYCL_OP_PROF");
+        enabled = e && atoi(e) != 0;
+        const char * n = getenv("GGML_SYCL_OP_PROF_EVERY");
+        every = n ? atoi(n) : 64;
+        if (every <= 0) every = 64;
+    }
+    void dump(int dev) {
+        std::vector<std::pair<std::string, ent>> v(stats[dev].begin(), stats[dev].end());
+        std::sort(v.begin(), v.end(), [](auto & a, auto & b) { return a.second.us > b.second.us; });
+        double tot = 0; for (auto & p : v) tot += p.second.us;
+        fprintf(stderr, "[SYCL-PROF] dev=%d graphs=%lld  graph_wall=%.1f us/graph  op_sum=%.1f us/graph\n",
+                dev, graphs[dev], graph_us[dev] / graphs[dev], tot / graphs[dev]);
+        for (auto & p : v) {
+            fprintf(stderr, "[SYCL-PROF] dev=%d %-48s calls/graph=%8.1f  us/graph=%10.1f  us/call=%8.2f  %5.1f%%\n",
+                    dev, p.first.c_str(), (double) p.second.n / graphs[dev], p.second.us / graphs[dev],
+                    p.second.us / p.second.n, 100.0 * p.second.us / tot);
+        }
+        stats[dev].clear(); graphs[dev] = 0; graph_us[dev] = 0;
+    }
+};
+static ggml_sycl_op_prof & ggml_sycl_prof() { static ggml_sycl_op_prof p; return p; }
+
+static std::string ggml_sycl_prof_label(const ggml_tensor * node, int fused) {
+    std::string l = ggml_op_desc(node);
+    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_GET_ROWS) && node->src[0]) {
+        l += "/"; l += ggml_type_name(node->src[0]->type);
+        if (node->src[1]) { char b[48]; snprintf(b, sizeof(b), " n=%lld", (long long) node->src[1]->ne[1]); l += b; }
+    }
+    if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[1]) {
+        char b[64]; snprintf(b, sizeof(b), "/%s kv=%lld", ggml_type_name(node->src[1]->type), (long long) node->src[1]->ne[1]); l += b;
+    }
+    if (fused > 0) { char b[24]; snprintf(b, sizeof(b), "+fused%d", fused); l += b; }
+    return l;
+}
+// -----------------------------------------------------------------------------------------
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_conv_window_match conv_window;
+    ggml_sycl_op_prof & prof = ggml_sycl_prof();
+    const bool profiling = prof.enabled && !g_sycl_recording_graph;
+    using prof_clock = std::chrono::steady_clock;
+    std::vector<std::pair<std::string, double>> prof_local;
+    prof_clock::time_point prof_t0, prof_g0;
+    int prof_idx = -1;
+    auto prof_flush = [&](int next_i) {
+        if (prof_idx < 0) return;
+        sycl_ctx->stream()->wait();
+        const double us = std::chrono::duration<double, std::micro>(prof_clock::now() - prof_t0).count();
+        prof_local.emplace_back(ggml_sycl_prof_label(cgraph->nodes[prof_idx], next_i - prof_idx - 1), us);
+        prof_idx = -1;
+    };
+    if (profiling) { sycl_ctx->stream()->wait(); prof_g0 = prof_clock::now(); }
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
         if (ggml_sycl_is_view_or_noop(node)) {
@@ -6787,6 +6853,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
+        if (profiling) { prof_flush(i); prof_idx = i; prof_t0 = prof_clock::now(); }
 
         // Run the window and cache updates at the convolution.
         if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&
@@ -6913,6 +6980,15 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
         }
         GGML_ASSERT(ok);
+    }
+    if (profiling) {
+        prof_flush(cgraph->n_nodes);
+        const double gus = std::chrono::duration<double, std::micro>(prof_clock::now() - prof_g0).count();
+        std::lock_guard<std::mutex> lk(prof.mtx);
+        const int dev = sycl_ctx->device;
+        for (auto & p : prof_local) { auto & e = prof.stats[dev][p.first]; e.us += p.second; e.n++; }
+        prof.graphs[dev]++; prof.graph_us[dev] += gus;
+        if (prof.graphs[dev] >= prof.every) prof.dump(dev);
     }
 }
 
@@ -7220,7 +7296,9 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
                 sycl_ex::command_graph model_sycl_graph(*(sycl_ctx->stream()), {sycl_ex::property::graph::assume_buffer_outlives_graph{}});
 
                 model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
+                g_sycl_recording_graph = true;
                 ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
+                g_sycl_recording_graph = false;
                 model_sycl_graph.end_recording();
 
                 if (!graph->exec_graph || !graph_update_support) {
